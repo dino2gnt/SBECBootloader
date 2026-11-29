@@ -15,7 +15,8 @@
 ; Host-facing commands (parallels JTECPLUS_Kernel.asm):
 ;   $10                                  alive check        -> $11
 ;   $20                                  erase whole chip   -> $21 echo, $22/err
-;   $30 CNTHI CNTLO <data>               RAM upload         -> $31 echo, $22 done
+;   $30 CNTHI CNTLO <data>               RAM upload         -> $31 echo, $22 done,
+;                                        $80 count zero or larger than buffer
 ;   $40 BANK ADRHI ADRLO CNTHI CNTLO     flash write        -> $41 echo, $22/err
 ;   $45 BANK ADRHI ADRLO CNTHI CNTLO     memory dump        -> $46 echo, <bytes>
 ;   $50 OFFHI OFFLO CNTHI CNTLO          EEPROM block read  -> $51 echo, <bytes>
@@ -26,42 +27,63 @@
 
 ;-------------------------------------------------------------------------
 ; Dispatcher
+;
+; Every command is acknowledged with command+1, so the ack is sent here
+; and the handlers are plain subroutines. Invariants the handlers rely
+; on and must keep: YK = 0, EK = 0, ZK:IZ = $F8000.
 ;-------------------------------------------------------------------------
-START:   jsr     RXBYTE
-         cmpb    #$10
-         beq     CMD_10
-         cmpb    #$20
-         lbeq    CMD_20
-         cmpb    #$30
-         lbeq    CMD_30
-         cmpb    #$40
-         lbeq    CMD_40
-         cmpb    #$45
-         lbeq    CMD_45
-         cmpb    #$50
-         lbeq    CMD_50
-         cmpb    #$55
-         lbeq    CMD_55
+START:   bsr     RXBYTE
+         ldy     #CMDTBL
+DSP_LP:  ldaa    0,Y
+         beq     START           ; end of table: unknown command, ignore
+         cba
+         beq     DSP_GO
+         aiy     #3
+         bra     DSP_LP
+DSP_GO:  incb
+         bsr     TXBYTE          ; ack = command + 1
+         ldy     1,Y
+         jsr     0,Y
          bra     START
 
-CMD_10:  ldab    #$11
-         jsr     TXBYTE
-         bra     START
+CMDTBL:  fcb     $10
+         fdb     NOOP
+         fcb     $20
+         fdb     CMD_20
+         fcb     $30
+         fdb     CMD_30
+         fcb     $40
+         fdb     CMD_40
+         fcb     $45
+         fdb     CMD_45
+         fcb     $50
+         fdb     CMD_50
+         fcb     $55
+         fdb     CMD_55
+         fcb     $00             ; end of table
 
 ;-------------------------------------------------------------------------
 ; SCI primitives
+;   RXBYTE  - receive into B (clobbers A)
+;   TXBYTE  - send B. Preserves B, clobbers A.
+;   RXECHO  - receive into B and echo it
+;   RXWORD  - receive two echoed bytes, big-endian, into D
+;   DELAY   - D * 0.625us. Returns D = 0.
 ;-------------------------------------------------------------------------
-TXBYTE:  ldaa    $7C0C,Z
+RXECHO:  bsr     RXBYTE
+TXBYTE:  ldaa    $7C0C,Z         ; SCSR hi - TDRE in bit 0
          anda    #$01
          beq     TXBYTE
-         stab    $7C0F,Z
-         ldd     #$0190
-         jsr     DELAY
-         rts
+         stab    $7C0F,Z         ; SCDR lo
+         pshb
+         ldd     #$0190          ; inter-byte delay (~0.25 ms)
+         bsr     DELAY
+         pulb
+NOOP:    rts
 
-RXBYTE:  ldaa    $7C0D,Z
+RXBYTE:  ldaa    $7C0D,Z         ; SCSR lo - RDRF / FE
          anda    #$42
-         cmpa    #$40
+         cmpa    #$40            ; RDRF=1, FE=0
          bne     RXBYTE
          ldab    $7C0F,Z
          rts
@@ -70,65 +92,126 @@ DELAY:   subd    #$0001
          bne     DELAY
          rts
 
+RXWORD:  bsr     RXECHO
+         pshb
+         bsr     RXECHO
+         pula
+         rts
+
+; RDCOUNT - read CNTHI CNTLO into CNTBYTE. Out: D = count, Z set if zero.
+RDCOUNT: bsr     RXWORD
+         std     CNTBYTE
+         rts
+
+; PGMADDR - read BANK ADRHI ADRLO CNTHI CNTLO.
+; Out: XK:IX = address, CNTBYTE = count, E = 0
+PGMADDR: bsr     RXECHO
+         tbxk
+         bsr     RXWORD
+         xgdx
+         bsr     RDCOUNT
+         clre
+         rts
+
 ;-------------------------------------------------------------------------
 ; CMD_45 - memory dump
+; Host: $45 BANK ADRHI ADRLO CNTHI CNTLO   (count 0 = 65536)
 ;-------------------------------------------------------------------------
-DUMPCNT: NOP
-         NOP
-CMD_45:  ldab    #$46
-         jsr     TXBYTE
-         jsr     RXBYTE
-         tbxk
-         jsr     TXBYTE
-         jsr     RXBYTE
-         stab    ADRWORD
-         jsr     TXBYTE
-         jsr     RXBYTE
-         stab    ADRWORD+1
-         ldx     ADRWORD
-         jsr     TXBYTE
-         jsr     RXBYTE
-         stab    DUMPCNT
-         jsr     TXBYTE
-         jsr     RXBYTE
-         stab    DUMPCNT+1
-         jsr     TXBYTE
+CMD_45:  bsr     PGMADDR
 DUMPLP:  ldab    0,X
-         jsr     TXBYTE
-         aix     #1
-         decw    DUMPCNT
+         bsr     TXBYTE
+         aix     #1              ; 20-bit add, carries into XK
+         decw    CNTBYTE
          bne     DUMPLP
-         lbra    START
-ADRWORD: NOP
+         rts
+
+;-------------------------------------------------------------------------
+; CMD_30 - RAM upload into the buffer at SETUP
+; Reply: $22 stored, $80 count zero or larger than the buffer. An
+; oversized upload is still consumed so the data is not parsed as
+; commands.
+;-------------------------------------------------------------------------
+CMD_30:  bsr     RDCOUNT
+         beq     RD_BAD          ; zero count
+         ldy     #SETUP
+         clre
+RD_STOR: bsr     RXBYTE
+         cpe     BUFMAX
+         bcc     RD_SKIP         ; past end of buffer: swallow, don't store
+         stab    E,Y
+RD_SKIP: adde    #1
+         cpe     CNTBYTE
+         bne     RD_STOR
+         ldd     BUFMAX
+         cpd     CNTBYTE
+         bcs     RD_BAD          ; count > buffer
+         ldab    #$22
+         bra     RD_TX
+RD_BAD:  ldab    #$80
+RD_TX:   jmp     TXBYTE
+CNTBYTE: NOP
          NOP
+BUFMAX:  fdb     $07C6-SETUP     ; buffer bytes available (2KB part);
+                                 ; SETUP raises it on 4KB parts
 
 ;-------------------------------------------------------------------------
 ; PROG_WORD - pulse-program one word at E,X
-; In:   X = bank base, E = offset into bank, SRCWORD = data
-; Out:  B = 0 success, B != 0 pulse retries exhausted
+; In:   XK:IX = base, E = offset (sign-extended by the CPU, keep < $8000),
+;       SRCWORD = data, TMRCNT = Vpp grace budget (see below)
+; Out:  B = 0 success, $01 pulse limit exhausted, $80 no Vpp (grace expired)
 ;
-; TI/Intel protocol: $4040 setup, write data, ~10us pulse, $C0C0 verify,
-; readback compare. Up to 26 pulses per TMS28F010A datasheet.
+; TMS28F010A algorithm: $40 setup, data (starts the pulse), 10us,
+; $C0 program-verify (ends the pulse), 6us, read back and compare.
+; Max 25 pulses per datasheet.
+;
+; Vpp grace: the host switches programming voltage on only after it has
+; read the command echo, and this chip has no status register to say
+; when it has arrived. Pulses without Vpp do nothing, so until one word
+; has been changed by a pulse, "25 pulses exhausted" is taken to mean
+; "Vpp not up yet" and the word is retried, bounded by the GPT window
+; budget in TMRCNT (TMRSTART at the top of each command, ~31 sec). The
+; first word that verifies after pulsing zeroes TMRCNT, and from then on
+; the 25-pulse limit is strict.
+;
+; A word that already reads as the target is not pulsed (as the
+; reference erase worker does for $0000) and does not end the grace
+; period, since it proves nothing about Vpp.
 ;-------------------------------------------------------------------------
 PROG_WORD:
-         ldab    #$1A
-         stab    PULSES
+         clrd
+         std     E,X             ; read mode
+         ldd     E,X
+         cpd     SRCWORD
+         beq     PW_SAME
+PW_NEW:  ldd     #$0019
+         std     PULSES
 PW_PULS: ldd     #$4040
          std     E,X
          ldd     SRCWORD
          std     E,X
-         ldd     #$0010
+         ldd     #$0010          ; 10us program pulse
          jsr     DELAY
          ldd     #$C0C0
          std     E,X
+         ldd     #$000A          ; 6us verify setup
+         jsr     DELAY
          ldd     E,X
          cpd     SRCWORD
          beq     PW_OK
          decw    PULSES
          bne     PW_PULS
-         ldab    #$01
+         tstw    TMRCNT
+         beq     PW_FAIL         ; Vpp known good: real failure
+         brclr   $7922,Z,#$10,PW_NEW  ; still in current window
+         bsr     TIMEOUT
+         decw    TMRCNT
+         bne     PW_NEW
+         ldab    #$80            ; grace expired, Vpp never arrived
          rts
-PW_OK:   clrb
+PW_FAIL: ldab    #$01
+         rts
+PW_OK:   clrw    TMRCNT          ; a pulse took: Vpp is up
+PW_SAME: clrb
          rts
 SRCWORD: NOP
          NOP
@@ -136,118 +219,36 @@ PULSES:  NOP
          NOP
 
 ;-------------------------------------------------------------------------
-; CMD_20 - erase whole flash chip
-;
-; Phase 1: pre-zero every word via PROG_WORD
-; Phase 2: $2020 setup + $2020 confirm (bulk erase)
-; Phase 3: $A0A0 verify pulses until all cells read $FFFF (max 3000)
+; GPT helpers. SETUP programs the prescaler (/256, ~65.5 kHz).
+;   TMRSTART - load the 31-window Vpp grace budget, open the first window
+;   TIMEOUT  - open a new ~1 sec window (OC2F sets when it closes)
 ;-------------------------------------------------------------------------
-CMD_20:  ldab    #$21
-         jsr     TXBYTE
-
-         ; Phase 1: walk chip programming $0000 at each word
-         clrd
-         std     SRCWORD
-         ldab    #4
-         tbxk
-         ldx     #0
-         clre
-
-PZ_LOOP: jsr     PROG_WORD
-         tstb
-         lbne    ER_FAIL
-         adde    #2              ; advance offset; E=0 indicates 64K wrap
-         bne     PZ_LOOP
-         txkb                    ; bump bank
-         addb    #1
-         tbxk
-         cmpb    #8              ; XK=8 means past $80000 (chip end)
-         blt     PZ_LOOP
-
-         ; Phase 2: bulk erase
-         clre
-         ldab    #4
-         tbxk
-         ldx     #0
-         ldd     #$2020
-         std     0,X             ; erase setup
-         ldd     #$2020
-         std     0,X             ; erase confirm
-
-         ; Phase 3: verify all $FFFF with shared pulse budget
-         ldd     #$0BB8
-         std     CNTBYTE
-
-VR_LOOP: ldd     #$A0A0
-         std     E,X             ; verify pulse
-         ldd     E,X
-         cpd     #$FFFF
-         beq     VR_NEXT
-         decw    CNTBYTE
-         beq     ER_TMO
-         bra     VR_LOOP         ; retry same word
-
-VR_NEXT: adde    #2
-         bne     VR_LOOP
-         txkb
-         addb    #1
-         tbxk
-         cmpb    #8
-         blt     VR_LOOP
-
-         ldab    #$22
-         bra     ER_DONE
-
-ER_TMO:  ldab    #$80
-ER_FAIL:
-ER_DONE: jsr     TXBYTE
-         ldab    #4
-         tbxk
-         ldx     #0
-         ldd     #$FFFF          ; force read-array on both chips
-         std     0,X
-         lbra    START
-
-;-------------------------------------------------------------------------
-; CMD_30 - RAM upload
-;-------------------------------------------------------------------------
-CMD_30:  ldab    #$31
-         jsr     TXBYTE
-         jsr     RDCOUNT
-         jsr     LOADY
-         clre
-RD_STOR: jsr     RXBYTE
-         stab    E,Y
-         adde    #1
-         cpe     CNTBYTE
-         bne     RD_STOR
-         clre
-         ldab    #$22
-         jsr     TXBYTE
-         lbra    START
-CNTBYTE: NOP
+TMRSTART:
+         ldd     #$001F
+         std     TMRCNT
+TIMEOUT: ldd     $790A,Z         ; TCNT
+         addd    #$F424
+         std     $7916,Z         ; TOC2
+         bclr    $7922,Z,#$10    ; clear OC2F
+         rts
+TMRCNT:  NOP
          NOP
 
-RDCOUNT: jsr     RXBYTE
-         stab    CNTBYTE
-         jsr     TXBYTE
-         jsr     RXBYTE
-         stab    CNTBYTE+1
-         jsr     TXBYTE
-         rts
-
-LOADY:   ldab    #0
-         tbyk
-         ldy     #SETUP
+; FLBASE - XK:IX = $40000
+FLBASE:  ldab    #4
+         tbxk
+         ldx     #0
          rts
 
 ;-------------------------------------------------------------------------
 ; CMD_40 - write RAM buffer to flash (TI dual-chip)
+; Host:  $40 BANK ADRHI ADRLO CNTHI CNTLO
+; Reply: $22 success, $01 program failed or a $FFFF word was not erased,
+;        $80 programming voltage never arrived
 ;-------------------------------------------------------------------------
-CMD_40:  ldab    #$41
-         jsr     TXBYTE
-         jsr     PGMADDR         ; XK=bank, X=addr, CNTBYTE=count, clre
-         jsr     LOADY
+CMD_40:  jsr     PGMADDR         ; XK:IX = address, CNTBYTE = count, E = 0
+         ldy     #SETUP
+         bsr     TMRSTART        ; Vpp grace budget
 
 WR_LOOP: ldd     E,Y             ; source word
          cpd     #$FFFF
@@ -255,51 +256,120 @@ WR_LOOP: ldd     E,Y             ; source word
          std     SRCWORD
          jsr     PROG_WORD
          tstb
-         bne     WR_ERR
+         bne     FL_END          ; B = $01 or $80
          bra     WR_NEXT
 
-WR_SKIP: ldd     #$C0C0          ; verify
-         std     E,X
+WR_SKIP: clrd                    ; nothing to program: check it is erased
+         std     E,X             ; read mode
          ldd     E,X
          cpd     #$FFFF
          bne     WR_ERR          ; erase wasn't clean
 
 WR_NEXT: adde    #2
          cpe     CNTBYTE
-         bne     WR_LOOP
+         bcs     WR_LOOP         ; unsigned E < count (odd counts terminate)
          ldab    #$22
-         bra     WR_DONE
+         bra     FL_END
 
 WR_ERR:  ldab    #$01
-WR_DONE: jsr     TXBYTE
+
+; FL_END - common exit for CMD_20/CMD_40. Abort any pending command,
+; return both chips to read mode, then send the result byte in B.
+; On this chip read is $00 and reset is $FF written twice.
+FL_END:  pshb
+         bsr     FLBASE
+         clrd
+         std     0,X
          ldd     #$FFFF
-         std     0,X             ; read-array on both chips
-         lbra    START
+         std     0,X
+         std     0,X
+         clrd
+         std     0,X
+         pulb
+         jmp     TXBYTE
 
-PGMADDR: jsr     RXBYTE
-         tbxk
-         jsr     TXBYTE
-         jsr     RXBYTE
-         stab    ADRWORD
-         jsr     TXBYTE
-         jsr     RXBYTE
-         stab    ADRWORD+1
-         jsr     TXBYTE
-         jsr     RDCOUNT
-         ldx     ADRWORD
+;-------------------------------------------------------------------------
+; CMD_20 - erase whole flash (both chips)
+;
+; Phase 1: program every word to $0000 via PROG_WORD (which also waits
+;          for Vpp, see there)
+; Phase 2: erase pulse ($20 setup, $20 confirm, 10 ms), then $A0
+;          erase-verify from the current address. On the first word that
+;          does not read $FFFF, pulse again and resume verifying there.
+;          Shared budget of 3000 pulses.
+;
+; The address is walked in XK:IX with aix (20-bit carry into XK). E stays
+; 0 because E,X offsets are sign-extended.
+;
+; Reply: $22 success, $01 pre-zero failed, $80 programming voltage never
+;        arrived or erase pulse budget exhausted
+;-------------------------------------------------------------------------
+CMD_20:  jsr     TMRSTART        ; Vpp grace budget
+         clrd
+         std     SRCWORD
          clre
-         rts
+         bsr     FLBASE
+PZ_LOOP: jsr     PROG_WORD
+         tstb
+         bne     FL_END          ; B = $01 or $80
+         aix     #2
+         txkb
+         cmpb    #8              ; XK=8 means past $7FFFF
+         bne     PZ_LOOP
+
+         jsr     FLBASE
+         ldd     #$0BB8
+         std     CNTBYTE
+ER_PULS: ldd     #$2020
+         std     0,X             ; erase setup
+         std     0,X             ; erase confirm, pulse starts
+         ldd     #$3E80          ; 10 ms
+         jsr     DELAY
+VR_LOOP: ldd     #$A0A0
+         std     0,X             ; erase-verify: ends pulse, latches address
+         ldd     #$000A          ; 6us
+         jsr     DELAY
+         ldd     0,X
+         cpd     #$FFFF
+         beq     VR_NEXT
+         decw    CNTBYTE
+         bne     ER_PULS
+         ldab    #$80
+         bra     FL_END
+
+VR_NEXT: aix     #2
+         txkb
+         cmpb    #8
+         bne     VR_LOOP
+         ldab    #$22
+         jmp     FL_END
 
 ;-------------------------------------------------------------------------
-; HC11_TX - JTEC HC11K4 hybrid transport
-; In:   A = data byte, B = command byte
-; Out:  D = response (B = response data byte)
-; Preserves: Y, K (XK/YK/ZK), Z
+; HC11K4 access (hybrid transport)
+;
+; HC11_SETA - send the address in ADRWORD ($AF hi, $A0 lo)
+; HC11_A2   - send $A2; the response is the byte the firmware read after
+;             $A0 (or read back after $A1). The SPI response to each
+;             transfer arrives during the next one.
+; HC11_TX   - one transfer.
+;   In:   A = data byte, B = command byte
+;   Out:  B = response data byte
+;   Preserves: X, Y, E, K
 ;-------------------------------------------------------------------------
-HC11_TX:
-         psha                    ; save data byte
+HC11_SETA:
+         ldd     ADRWORD
+         pshb
+         ldab    #$AF
+         bsr     HC11_TX
+         pula
+         ldab    #$A0
+         bra     HC11_TX
+
+HC11_A2: clra
+         ldab    #$A2
+HC11_TX: psha                    ; save data byte
          pshb                    ; save command byte
-HC11_W:  ldaa    $7A11,Z         ; PORTF
+HC11_W:  ldaa    $7A19,Z         ; PORTF
          bita    #$20
          bne     HC11_W          ; wait for HC11K4 ready
          tekb                    ; B = old EK
@@ -315,8 +385,7 @@ HC11_W:  ldaa    $7A11,Z         ; PORTF
          std     $7D20,Z         ; TR (QSPI TX RAM word 0)
          ldaa    #$1E
          staa    $7D40,Z         ; CR (QSPI command RAM) - 1 word, CONT
-         ldd     #0
-         std     $7C1C,Z         ; SPCR2 - 1-word queue
+         clrw    $7C1C,Z         ; SPCR2 - 1-word queue
          ldd     #$8404
          std     $7C1A,Z         ; SPCR1 - SPE on, start transfer
 HC11_CK: ldaa    $7C1F,Z         ; SPSR
@@ -327,151 +396,78 @@ HC11_CK: ldaa    $7C1F,Z         ; SPSR
          rts
 
 ;-------------------------------------------------------------------------
-; HC11_RDBYTE - read one byte from HC11K4 memory
-; In:   D = HC11K4 16-bit address
-; Out:  B = byte value
+; EE_HDR - read OFFHI OFFLO CNTHI CNTLO for the EEPROM commands, validate,
+; and map the offset into HC11K4 space ($0D80 + offset) in ADRWORD.
+; Out: Z set = OK. Z clear = rejected, error byte already sent:
+;      $84 offset out of range, $80 invalid count
 ;-------------------------------------------------------------------------
-HC11_RDBYTE:
-         pshm    E,X
-         std     SAVADR
-         ldaa    SAVADR
-         ldab    #$AF
-         jsr     HC11_TX
-         ldaa    SAVADR+1
-         ldab    #$A0
-         jsr     HC11_TX
-         ldaa    #0
-         ldab    #$A2
-         jsr     HC11_TX         ; B has the byte
-         pulm    X,E
+EE_HDR:  jsr     RXWORD
+         std     ADRWORD
+         jsr     RDCOUNT
+         beq     EE_CNT          ; zero count
+         ldd     ADRWORD
+         cpd     #$0280
+         bcc     EE_OFF
+         addd    CNTBYTE
+         bcs     EE_CNT          ; wrapped past $FFFF
+         cpd     #$0280
+         bhi     EE_CNT
+         ldd     ADRWORD
+         addd    #$0D80
+         std     ADRWORD
+         clrb                    ; Z = 1
          rts
-SAVADR:  NOP
+EE_CNT:  ldab    #$80
+         bra     EE_ERR
+EE_OFF:  ldab    #$84
+EE_ERR:  jsr     TXBYTE
+         tstb                    ; Z = 0
+         rts
+ADRWORD: NOP
          NOP
-
-;-------------------------------------------------------------------------
-; HC11_WRBYTE - write one byte to HC11K4 memory, verify
-; In:   X = HC11K4 16-bit address, A = byte to write
-; Out:  B = 0 success, B != 0 mismatch
-;-------------------------------------------------------------------------
-HC11_WRBYTE:
-         pshm    E
-         stx     SAVADR
-         staa    SAVDAT
-         ldaa    SAVADR
-         ldab    #$AF
-         jsr     HC11_TX
-         ldaa    SAVADR+1
-         ldab    #$A0
-         jsr     HC11_TX
-         ldaa    SAVDAT
-         ldab    #$A1
-         jsr     HC11_TX
-         ldaa    #0
-         ldab    #$A2
-         jsr     HC11_TX         ; B = readback
-         cmpb    SAVDAT
-         beq     HC11_WROK
-         ldab    #$FF
-         bra     HC11_WRX
-HC11_WROK:
-         clrb
-HC11_WRX:
-         pulm    E
-         rts
 SAVDAT:  NOP
 
 ;-------------------------------------------------------------------------
 ; CMD_50 - read EEPROM block via HC11K4
+; Host:  $50 OFFHI OFFLO CNTHI CNTLO
+; Reply: error byte, or COUNT data bytes
 ;-------------------------------------------------------------------------
-CMD_50:  ldab    #$51
-         jsr     TXBYTE
-         jsr     RXBYTE
-         stab    ADRWORD
-         jsr     TXBYTE
-         jsr     RXBYTE
-         stab    ADRWORD+1
-         jsr     TXBYTE
-         jsr     RDCOUNT
-         ldd     ADRWORD
-         cpd     #$0280
-         lbcc    EE_OFF
-         addd    CNTBYTE
-         cpd     #$0280
-         lbhi    EE_CNT
-         ldd     CNTBYTE
-         lbeq    EE_CNT
-         ldd     ADRWORD
-         addd    #$0D80
-         std     ADRWORD
-         clre
-
+CMD_50:  bsr     EE_HDR
+         bne     EE_RET
 RD_EE_LP:
-         ldd     ADRWORD
-         jsr     HC11_RDBYTE
+         jsr     HC11_SETA
+         jsr     HC11_A2         ; B = EEPROM byte
          jsr     TXBYTE
-         ldd     ADRWORD
-         addd    #1
-         std     ADRWORD
-         adde    #1
-         cpe     CNTBYTE
-         blt     RD_EE_LP
-         lbra    START
+         incw    ADRWORD
+         decw    CNTBYTE
+         bne     RD_EE_LP
+EE_RET:  rts
 
 ;-------------------------------------------------------------------------
 ; CMD_55 - write EEPROM block via HC11K4
+; Host:  $55 OFFHI OFFLO CNTHI CNTLO <data, each byte echoed>
+; Reply: error byte, or after the data $22 success / $01 verify failed
 ;-------------------------------------------------------------------------
-CMD_55:  ldab    #$56
-         jsr     TXBYTE
-         jsr     RXBYTE
-         stab    ADRWORD
-         jsr     TXBYTE
-         jsr     RXBYTE
-         stab    ADRWORD+1
-         jsr     TXBYTE
-         jsr     RDCOUNT
-         ldd     ADRWORD
-         cpd     #$0280
-         lbcc    EE_OFF
-         addd    CNTBYTE
-         cpd     #$0280
-         lbhi    EE_CNT
-         ldd     CNTBYTE
-         lbeq    EE_CNT
-         ldd     ADRWORD
-         addd    #$0D80
-         std     ADRWORD
-         clre
-
+CMD_55:  bsr     EE_HDR
+         bne     EE_RET
 WR_EE_LP:
-         jsr     RXBYTE
-         jsr     TXBYTE
-         pshb                    ; save byte (ldd next will clobber B)
-         ldd     ADRWORD
-         xgdx                    ; X = HC11K4 address
-         pula                    ; A = byte (originally in B)
-         jsr     HC11_WRBYTE
-         cmpb    #0
-         lbne    EE_WRERR
-         ldd     ADRWORD
-         addd    #1
-         std     ADRWORD
-         adde    #1
-         cpe     CNTBYTE
-         blt     WR_EE_LP
+         jsr     RXECHO
+         stab    SAVDAT
+         jsr     HC11_SETA
+         ldaa    SAVDAT
+         ldab    #$A1            ; write byte
+         jsr     HC11_TX
+         jsr     HC11_A2         ; B = readback
+         cmpb    SAVDAT
+         bne     EE_WRERR
+         incw    ADRWORD
+         decw    CNTBYTE
+         bne     WR_EE_LP
          ldab    #$22
-         jsr     TXBYTE
-         lbra    START
-
-EE_OFF:  ldab    #$84
-         jsr     TXBYTE
-         lbra    START
-EE_CNT:  ldab    #$80
-         jsr     TXBYTE
-         lbra    START
+         bra     EE_TX
 EE_WRERR:
          ldab    #$01
-         jsr     TXBYTE
-         lbra    START
+EE_TX:   jmp     TXBYTE
 
 ;=========================================================================
 ; SETUP - runs once, then overwritable by CMD_30
@@ -483,14 +479,16 @@ SETUP:   orp     #$00E0
          ldab    #$00
          tbsk
          lds     #$07F6          ; 2KB default
+         clrb
+         tbek
+         tbyk
          ldab    $7A02,Z         ; SIMTR
          cmpb    #$83
          beq     SU_SS
          lds     #$0FF6          ; 4KB part
-SU_SS:   clrb
-         tbek
-         tbyk
-         ldab    #$04
+         ldd     #$0FC6-SETUP
+         std     BUFMAX
+SU_SS:   ldab    #$04
          tbxk
          ldx     #$8000
 
@@ -526,7 +524,12 @@ SU_SS:   clrb
          ldaa    #$1F
          staa    $7C16,Z         ; PQSPAR
 
-         jsr     HC11_INIT
+         ; GPT: no output actions, /256 prescaler for the Vpp grace timer
+         clr     $791E,Z         ; TCTL1
+         ldab    #6
+         stab    $7921,Z         ; TMSK2
+
+         bsr     HC11_INIT
 
          ldab    #$22
          jsr     TXBYTE
@@ -561,7 +564,7 @@ HC11_UP: pshm    E
          rts
 
 ;-------------------------------------------------------------------------
-; HC11K4 firmware bytecode (lifted from JTEC_Read_PN.asm)
+; HC11K4 firmware bytecode (lifted from Daniel)
 ; Declared as 196 bytes; actual content is 194 bytes plus 2 padding
 ; bytes (the original worker reads 2 bytes of RAM garbage past the end;
 ; we make that deterministic).
