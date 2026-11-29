@@ -1,4 +1,4 @@
-#!/usr/bin/env python3.10
+#!/usr/bin/env python3.13
 
 import argparse
 import os
@@ -7,10 +7,11 @@ import signal
 import serial
 import time
 
-parser = argparse.ArgumentParser(description='A basic ECU reader & writer for the SBEC3')
+parser = argparse.ArgumentParser(description='A basic ECU reader & writer for the SBEC3, JTEC and JTEC+')
 parser.add_argument('--device','-d', dest='serialDevice', action='store', default='/dev/ttyUSB0', help='The serial device to use (default: /dev/ttyUSB0)')
 parser.add_argument('--baud', '-b', dest='Baud', action='store', default=62500, type=float, help='Connection baud rate (default: 62500)')
-parser.add_argument('--bootloader', '-l', dest='bootloader', action='store', default="bootloader-256K.bin", help='Bootloader image to use (default: bootloader-256K.bin)')
+parser.add_argument('--ecu', '-e', dest='ecu', action='store', choices=['sbec3-128', 'sbec3-256', 'jtec', 'jtecplus'], default='sbec3-256', help='ECU type. MOST early (-97) SBEC3 ECUs are 128K, most late (98-) are 256K (default: sbec3-256)')
+parser.add_argument('--bootloader', '-l', dest='bootloader', action='store', default=None, help='Bootloader image to use (default: the reflash kernel for the selected --ecu)')
 parser.add_argument('--skip-bootstrap', '-s', dest='readyBS', action='store_const', const=True, default=False, help='If the ECU is already in bootstrap with a running bootloader, use this to skip handshake and upload (default: False)')
 parser.add_argument('--write','-w', dest='binFile', action='store', help='The path and filename of the binary file to write to the ECU')
 parser.add_argument('--writebuffer','-u', dest='bufferSize', action='store', type=int, default=2048,  help='The amount of ECU RAM to use for write buffer. (default: 2048)')
@@ -19,13 +20,59 @@ parser.add_argument('--read-partnum','-p', dest='rpartNum', action='store_const'
 parser.add_argument('--write-partnum','-n', dest='wpartNum', action='store_const', const=True, default=None, help='Write a part number stored to the ECU EEPROM')
 parser.add_argument('--read-vin','-v', dest='rvin', action='store_const', const=True, default=None, help='Read and print the VIN stored in the ECU EEPROM')
 parser.add_argument('--write-vin','-i', dest='wvin', action='store_const', const=True, default=None, help='Write a VIN to the ECU EEPROM')
-parser.add_argument('--flash-size', '-f', dest='flashsz', action="store", choices=['128', '256'], default='256', help='Flash firmware image size. MOST early (-97) SBEC3 ECUs are 128K, most late (98-) are 256K (default: 256)')
-parser.add_argument('--erase', dest='eraseBank', action='store', choices=['0', '1', '2', '3', '4', 'ALL'], default=None, help='Erase Flash Bank [0,1,2,3,4|ALL], required prior to reprogramming (default: None)')
+parser.add_argument('--read-eeprom', dest='reeprom', action='store', default=None, help='Read the entire EEPROM and store it as REEPROM (JTEC and JTEC+ only)')
+parser.add_argument('--write-eeprom', dest='weeprom', action='store', default=None, help='Write the EEPROM image WEEPROM to the ECU, changed bytes only. The current contents are backed up first (JTEC and JTEC+ only)')
+parser.add_argument('--erase', dest='erase', action='store_const', const=True, default=False, help='Erase the entire flash, required prior to reprogramming (default: False)')
 parser.add_argument('--read-serial', dest='readserial', action='store', default=None, type=int, help='Read READSERIAL bytes of data from the buffer and exit, used to read the output of raw commands.')
 parser.add_argument('--send-serial', dest='sendserial', action='store', default=None, help='Write serial data to the device. Used to send raw commands. Follow with --read-serial # to read # bytes of the response')
 parser.add_argument('--invert-rts', dest='invert_rts', action='store_const', const=True, default=False, help='Swap RTS hi / low if you are defaulting to RTS hi for some reason (default: False)')
 parser.add_argument('--debug', dest='debug', action='store_const', const=True, default=False, help='Show lots of debug output')
 args = parser.parse_args()
+
+# Per-ECU settings.
+#  bootloader:   default reflash kernel image
+#  flashSize:    flash size in bytes, mapped at 0x40000
+#  eraseCmds:    command 20 requests that together erase the whole chip. The SBEC3 kernels
+#                take a 20 bit address inside the bank to erase; the JTEC kernels take no
+#                address and always erase everything.
+#  eraseTimeout: seconds to wait for the result of one erase request (longer than the kernel's own timeout)
+#  writeTimeout: seconds to wait for the result of one command 40
+ECUS = {
+   'sbec3-128': { 'bootloader': 'bootloader-128K.bin', 'flashSize': 131072,
+                  'eraseCmds': ['20040000'],
+                  'eraseTimeout': 330, 'writeTimeout': 330 }, # the janky-ass 128K chips can sit and spin a really long time
+   'sbec3-256': { 'bootloader': 'bootloader-256K.bin', 'flashSize': 262144,
+                  'eraseCmds': ['20040000', '20044000', '20046000', '20048000', '20060000'],
+                  'eraseTimeout': 40, 'writeTimeout': 60 },
+   'jtec':      { 'bootloader': 'bootloader-jtec.bin', 'flashSize': 262144,
+                  'eraseCmds': ['20'],
+                  'eraseTimeout': 120, 'writeTimeout': 60 },  # 31s Vpp grace + pre-zero + up to 30s of erase pulses
+   'jtecplus':  { 'bootloader': 'bootloader-jtecplus.bin', 'flashSize': 262144,
+                  'eraseCmds': ['20'],
+                  'eraseTimeout': 180, 'writeTimeout': 60 },  # 5 sectors, up to 31s each
+}
+ecu = ECUS[args.ecu]
+if args.bootloader is None:
+   args.bootloader = ecu['bootloader']
+
+# The JTEC kernels use block EEPROM commands (50/55 OFFHI OFFLO CNTHI CNTLO), the SBEC3 kernels
+# work a word at a time, and the part number / VIN offsets below are only known for the SBEC3.
+isJtec = args.ecu in ('jtec', 'jtecplus')
+if isJtec and (args.rpartNum or args.wpartNum or args.rvin or args.wvin):
+   print("The part number and VIN options are not supported on", args.ecu, "(EEPROM offsets unknown). Use --read-eeprom / --write-eeprom.")
+   exit(1)
+if not isJtec and (args.reeprom is not None or args.weeprom is not None):
+   print("--read-eeprom and --write-eeprom are only supported on jtec and jtecplus.")
+   exit(1)
+EEPROM_SIZE = 640   # JTEC / JTEC+ EEPROM, offsets 0x0000 - 0x027F
+EEPROM_CHUNK = 64   # bytes per EEPROM command
+if args.weeprom is not None:
+   if not os.path.isfile(args.weeprom):
+      print(args.weeprom, "does not exist!")
+      exit(1)
+   if os.path.getsize(args.weeprom) != EEPROM_SIZE:
+      print(args.weeprom, "must be exactly", EEPROM_SIZE, "bytes.")
+      exit(1)
 
 #Python sucks ass for bitwise math on bytes :-/
 def solveSeed(seed):
@@ -52,6 +99,67 @@ def checksum(message):
         csum = csum - 256
    return csum
 
+EEPROM_ERRORS = { 0x80: "invalid count", 0x84: "offset out of range" }
+
+# Send a JTEC EEPROM command header and check the echo and the kernel's accept byte.
+# The kernel answers <cmd+1> <header echoed> then 22 if data will follow, or an error byte.
+def eepromHeader(cmd, offset, count):
+   header = bytes([cmd]) + offset.to_bytes(2, 'big') + count.to_bytes(2, 'big')
+   ser.write(header)
+   response = ser.read(6)
+   if args.debug:
+      print("EEPROM command :", header.hex())
+      print("EEPROM response:", response.hex())
+   if len(response) != 6 or response[0] != cmd + 1 or response[1:5] != header[1:]:
+      print("Unexpected response to EEPROM command", header.hex() + ":", response.hex())
+      exit(1)
+   if response[5] != 0x22:
+      print("EEPROM command", header.hex(), "rejected:", EEPROM_ERRORS.get(response[5], response[5:6].hex()))
+      exit(1)
+
+# Read count bytes of JTEC EEPROM starting at offset.
+def eepromRead(offset, count):
+   data = bytearray()
+   while count > 0:
+      n = min(count, EEPROM_CHUNK)
+      eepromHeader(0x50, offset, n)
+      ser.timeout = 10
+      chunk = ser.read(n)
+      ser.timeout = 3
+      if len(chunk) != n:
+         print("EEPROM read at offset", hex(offset), "returned", len(chunk), "of", n, "bytes")
+         exit(1)
+      data += chunk
+      offset += n
+      count -= n
+   return data
+
+# Write data to JTEC EEPROM starting at offset. Returns True if the kernel verified every byte.
+# The kernel is deaf while the co-processor programs a byte, so every byte waits for its echo.
+def eepromWrite(offset, data):
+   ok = True
+   pos = 0
+   while pos < len(data):
+      chunk = data[pos:pos+EEPROM_CHUNK]
+      eepromHeader(0x55, offset + pos, len(chunk))
+      for bite in chunk:
+         ser.write(bytes([bite]))
+         echo = ser.read(1)
+         if echo != bytes([bite]):
+            print("EEPROM write at offset", hex(offset + pos), "lost sync: sent", bytes([bite]).hex(), "got", echo.hex())
+            exit(1)
+      ser.timeout = 10
+      result = ser.read(1)
+      ser.timeout = 3
+      if result == b'\x01':
+         print("EEPROM write at offset", hex(offset + pos), "failed verification in the ECU")
+         ok = False
+      elif result != b'\x22':
+         print("Unexpected result for EEPROM write at offset", hex(offset + pos) + ":", result.hex())
+         exit(1)
+      pos += len(chunk)
+   return ok
+
 def handler(signum, frame):
     print("Exiting on ^C, cleaning up...") 
     ser.close()
@@ -74,8 +182,8 @@ ser.timeout = 3
 ser.baudrate = args.Baud
 
 try:
-   ser.open()
    ser.rts = rts_off
+   ser.open()
 except serial.SerialException as e:
    print('Could not open serial port {}: {}\n'.format(ser.name, e))
    exit(1)
@@ -96,8 +204,8 @@ if args.readyBS == False:  #the user says we're already bootstrapped, so skip th
       pass
    elif yn == 'y':
       ser.rts = rts_on
-      print ("20V+ ON for 10 seconds. Turn key on now!")
-      time.sleep(10)
+      print ("20V+ ON for 5 seconds. Turn key on now!")
+      time.sleep(5)
       ser.rts = rts_off
       print ("20V+ OFF! Trying Magic Byte...")
       ser.read(4) #read until timeout to clear the buffer of bootup output
@@ -136,7 +244,7 @@ if args.readyBS == False:  #the user says we're already bootstrapped, so skip th
          if args.debug:
             print(seedResp.hex())
          ser.write(seedResp)
-         response = ser.read(7)
+         response = ser.read(5)
          if response.count(b'\x26\xd0\x67\xc2\x1f') == 1: #fuck yeah, bitches!
             print(response.hex(), "Solution accepted!!!")
          else:
@@ -161,10 +269,10 @@ if args.readyBS == False:  #the user says we're already bootstrapped, so skip th
          print("Sent     ", preamble.hex()) 
          print("Received ", response.hex())
       x = 0
-      y = 32
-      z = 32 #32 byte chunks
+      y = 64
+      z = 64 #32 byte chunks
       with open(bootloaderName, 'rb') as f:
-         for block in iter(partial(f.read, 32), b''): #block is a 32byte chunk of $file
+         for block in iter(partial(f.read, 64), b''): #block is a 64byte chunk of $file
            if args.debug:
               print("X",x, "Y",y, "Z",z)
            ser.write(block)
@@ -199,10 +307,7 @@ if args.dumpFile is not None:
          pass
       else:
          exit(1)
-   if args.flashsz == '128':
-      imageSize = 131071
-   else:
-      imageSize = 262143
+   imageSize = ecu['flashSize']
    bytesRead = bytearray()
    #45 0X XX XX YY YY
    y = 0  # start
@@ -248,72 +353,53 @@ if args.dumpFile is not None:
    ser.close()
    exit(0)
 
-if args.eraseBank is not None:
-   args.eraseBank = args.eraseBank.upper()
-   if args.eraseBank == 'ALL':
-      args.eraseBank = [0, 1, 2, 3, 4]
-   for bank in args.eraseBank:
-      cmd20 = bytearray.fromhex('20') #build the command
-      cmd20r = bytearray.fromhex('21') #build the expected response
-      print("Bank:",bank)
-      if bank == 0 or bank == '0':
-         eraseBank = bytearray.fromhex('040000')
-      elif bank == 1 or bank == '1':
-         eraseBank = bytearray.fromhex('044000')
-      elif bank == 2 or bank == '2':
-         eraseBank = bytearray.fromhex('046000')
-      elif bank == 3 or bank == '3':
-         eraseBank = bytearray.fromhex('048000')
-      elif bank == 4 or bank == '4':
-         eraseBank = bytearray.fromhex('060000')
-      else:
-         print("Bank must be 0 to 4 or \"all\", exiting...")
-         exit(1)
-      for addr in eraseBank:
-         cmd20.append(addr)
-         cmd20r.append(addr)
-      if args.debug:
-         print(cmd20.hex())
-      yn = input("Erasing Bank"+str(bank)+" 'y' to confirm: ")
-      if yn == 'y':
-         pass
-      else:
-         exit(1)
+if args.erase:
+   yn = input("Erasing the entire flash (" + args.ecu + "). 'y' to confirm: ")
+   if yn != 'y':
+      exit(1)
+   step = 1
+   for cmdHex in ecu['eraseCmds']:
+      cmd20 = bytearray.fromhex(cmdHex)   #the command
+      cmd20r = bytearray(cmd20)           #the expected response: 21, then any address bytes echoed
+      cmd20r[0] = 0x21
+      what = "Erase " + str(step) + "/" + str(len(ecu['eraseCmds']))
+      if len(cmd20) > 1:
+         what += " @" + cmd20[1:].hex()
+      step += 1
       ser.write(cmd20)
-      response = ser.read(4)
+      response = ser.read(len(cmd20r))
       if args.debug:
          print("Command :", cmd20.hex())
          print("Response:", response.hex())
       if response.count(cmd20r) != 1:
-         print("Unexpected response to erase command", response.hex())
+         print(what, "unexpected response to erase command:", response.hex())
+         exit(1)
+      print(what, "command sent, applying programming voltage...")
+      ser.timeout = ecu['eraseTimeout']
+      ser.rts = rts_on
+      response = ser.read(1)
+      ser.timeout = 3
+      ser.rts = rts_off
+      if response == b'\x22':
+         print(what, "successful!")
+      elif response == b'':
+         print(what, "no response from the kernel after", ecu['eraseTimeout'], "seconds")
+         exit(1)
+      elif response == b'\x80':
+         print(what, "timed out, check programming voltage?")
          exit(1)
       else:
-         print("Erase bank", bank, "command sent, applying programming voltage...")
-         if args.flashsz == '128':
-            ser.timeout = 330 # this is longer then the bootloader's timeout so we catch the response
-         else:
-            ser.timeout = 40
-         ser.rts = rts_on
-         response = ser.read(1)
-         ser.timeout = 3
-         ser.rts = rts_off
-         if response == b'\x80':
-            print("Erase bank", bank, "command timed out, check programming voltage?")
-         elif response == b'\x22':
-            print("Erase command on", bank," successful!")
-         else:
-            print("Unexpected response to erase command: ", response.hex()) 
-         
+         print(what, "failed, kernel returned:", response.hex())
+         exit(1)
+
 # Write
+bufferSize = args.bufferSize
 if args.binFile is not None:
    if not os.path.isfile(args.binFile):
       print(args.binFile, "does not exist!")
       exit(1)
-   if os.path.getsize(args.binFile) > 262144:
-      print("File size is greater than 256KB, I don't know what to do with that.")
-      exit(1)
-   elif args.flashsz == 128 and os.path.getsize(args.binFile) > 131071:
-      print("Flash size is 128KB and file size is greater than 128K, I don't know what to do with that.")
+   if os.path.getsize(args.binFile) > ecu['flashSize']:
+      print("File size is greater than the", ecu['flashSize'] // 1024, "KB flash of", args.ecu + ", I don't know what to do with that.")
       exit(1)
    if bufferSize > 3072:
       print("Maximum buffer size is 3072 bytes (to leave space for the bootloader and stack)")
@@ -321,50 +407,47 @@ if args.binFile is not None:
    if bufferSize % 2:
       bufferSize += 1  # needs to be whole words
       print("Adjusting buffersize to",bufferSize)
-   stageBytes = bufferSize.to_bytes(2, 'big')
       
 # get the size of the file
 # if it's bigger than 262144 say no.
-# send 30 07 FF to stage 2048 bytes
+# send 30 08 00 to stage 2048 bytes (the last block may be shorter; the count always matches the bytes sent)
 # iterate over the file and send 64byte chunks until we get a 22 back
 # repeat
    blkcount = 1
    targetAddr = 262144  #someday I'll try to do this by bank; this is an int so I can do simple addition on it.
    endAddr = 524288   # 0x40000 - 0x80000
-   cmd30 = bytearray.fromhex('30')
-   cmd30r = bytearray.fromhex('31') 
-   for bite in stageBytes:
-      cmd30.append(bite)
-      cmd30r.append(bite)
    with open(args.binFile, 'rb') as f:
-      for block in iter(partial(f.read, bufferSize), b''): #block is a bufferSize chunk of $file
-         x = 0  #head index
-         y = 64 #tail index 
+      for block in iter(partial(f.read, bufferSize), b''): #block is a bufferSize chunk of $file, the last one may be shorter
+         if len(block) % 2:
+            block += b'\xff'  # needs to be whole words; FF leaves the flash byte erased
+         blockLen = len(block)
+         stageBytes = blockLen.to_bytes(2, 'big')
+         cmd30 = bytearray.fromhex('30')
+         cmd30r = bytearray.fromhex('31')
+         for bite in stageBytes:
+            cmd30.append(bite)
+            cmd30r.append(bite)
          z = 64 #TX chunk size
          ser.write(cmd30)
          response = ser.read(3)
 #         response = cmd30r
          if args.debug:
             print("CMD30 Buffer Size:", bufferSize)
-            print("CMD30 Blocklen   :", len(block))
+            print("CMD30 Blocklen   :", blockLen)
             print("CMD30 Command    :", cmd30.hex())
             print("CMD30 Response   :", response.hex())
          if response.count(cmd30r) != 1: #we're good, send bufferSize bytes along
             print("Unexpected response to data staging command: ", response.hex())
             exit(1)
          else:
-            while x <= len(block):
-               chunk = block[x:y]
+            for x in range(0, blockLen, z):
+               chunk = block[x:x+z]
                if args.debug:
-                  print("X",x, "Y",y, "Z",z)
+                  print("X",x, "Z",z)
                ser.write(chunk)
                if args.debug:
                   print("CHUNKLEN:", len(chunk))
                   print("CMD30 TX:",chunk.hex())
-               x += z
-               y += z
-               if y >= len(block):  # Don't run off the end
-                  y = len(block)
             response = ser.read(1)
 #            response = b'\x22'
             if response != b'\x22':
@@ -372,12 +455,12 @@ if args.binFile is not None:
                exit(1)
             else:
                if args.debug:
-                  print("Transferred",bufferSize,"bytes to RAM buffer")
+                  print("Transferred",blockLen,"bytes to RAM buffer")
                   print("Data staged, attempting to program...")
                cmd40 = bytearray.fromhex('40')
                cmd40r = bytearray.fromhex('41')
                addrBytes = targetAddr.to_bytes(3,'big')   #e.g. "04 00 00"
-               sizeBytes = bufferSize.to_bytes(2,'big')   #e.g. "07 FF"
+               sizeBytes = blockLen.to_bytes(2,'big')   #e.g. "08 00"
                for bite in addrBytes:
                   cmd40.append(bite)
                   cmd40r.append(bite)
@@ -385,7 +468,7 @@ if args.binFile is not None:
                   cmd40.append(bite)
                   cmd40r.append(bite)
                if args.debug:
-                  ending = targetAddr + bufferSize
+                  ending = targetAddr + blockLen
                   endByte = ending.to_bytes(3,'big')
                   print("Program starting addr: ",addrBytes.hex())
                   print("Program ending addr  : ",endByte.hex())
@@ -399,10 +482,7 @@ if args.binFile is not None:
                   print("Unexpected response to program address command: ", response.hex())
                   exit(1)
                else:
-                  if args.flashsz == '128':
-                     ser.timeout = 330 # the janky-ass 128K chips can sit and spin a really long time
-                  else:
-                     ser.timeout = 60 #long enough to catch the bootloader response on timeout
+                  ser.timeout = ecu['writeTimeout'] #long enough to catch the bootloader response on timeout
                   ser.rts = rts_on
                   response = ser.read(1)
                   ser.rts = rts_off
@@ -416,7 +496,7 @@ if args.binFile is not None:
                   else:
                      print("Unexpected response to program command: ", response.hex())
                      exit(1)
-                  targetAddr += bufferSize #increment targetAddr by the size of the buffer
+                  targetAddr += blockLen #increment targetAddr by the size of the block just written
                   if targetAddr > endAddr:
                      targetAddr = endAddr
                   time.sleep(1)
@@ -528,6 +608,58 @@ if args.rvin is not None:
          vin.append(response[3])
          vin.append(response[4])            
    print("Vehicle Identification Number from EEPROM: ",vin[0:17].decode('utf8', errors='replace')) #chop off the last byte
+
+if args.reeprom is not None:
+   fileName = args.reeprom
+   if os.path.isfile(fileName):
+      yn = input("File "+fileName+" already exists. Overwrite? y/n: ")
+      if yn != 'y':
+         exit(1)
+   print("Reading", EEPROM_SIZE, "bytes of EEPROM...")
+   eeprom = eepromRead(0, EEPROM_SIZE)
+   with open(fileName, "wb") as f:
+      f.write(eeprom)
+   print("Wrote", len(eeprom), "bytes to " + fileName)
+
+if args.weeprom is not None:
+   with open(args.weeprom, 'rb') as f:
+      newData = f.read()
+   print("Reading the current EEPROM contents...")
+   oldData = eepromRead(0, EEPROM_SIZE)
+   backupName = "eeprom-backup-" + time.strftime("%Y%m%d-%H%M%S") + ".bin"
+   with open(backupName, "wb") as f:
+      f.write(oldData)
+   print("Saved the current EEPROM contents to " + backupName)
+   # Only write runs of bytes that differ, to spare the EEPROM and the wait.
+   runs = []
+   i = 0
+   while i < EEPROM_SIZE:
+      if newData[i] != oldData[i]:
+         j = i
+         while j < EEPROM_SIZE and newData[j] != oldData[j]:
+            j += 1
+         runs.append((i, j))
+         i = j
+      else:
+         i += 1
+   changed = sum(j - i for i, j in runs)
+   if changed == 0:
+      print("EEPROM already matches " + args.weeprom + ", nothing to write.")
+   else:
+      yn = input("Writing " + str(changed) + " changed byte(s) to the EEPROM. 'y' to confirm: ")
+      if yn != 'y':
+         exit(1)
+      allOk = True
+      for i, j in runs:
+         print("Writing EEPROM offset", hex(i), "-", hex(j - 1), "...")
+         if not eepromWrite(i, newData[i:j]):
+            allOk = False
+      print("Reading the EEPROM back to verify...")
+      if eepromRead(0, EEPROM_SIZE) == newData and allOk:
+         print("EEPROM written and verified.")
+      else:
+         print("EEPROM does NOT match " + args.weeprom + " after writing! The previous contents are in " + backupName)
+         exit(1)
 
 if args.sendserial is not None:
    time.sleep(1)

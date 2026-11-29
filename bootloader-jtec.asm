@@ -19,8 +19,9 @@
 ;                                        $80 count zero or larger than buffer
 ;   $40 BANK ADRHI ADRLO CNTHI CNTLO     flash write        -> $41 echo, $22/err
 ;   $45 BANK ADRHI ADRLO CNTHI CNTLO     memory dump        -> $46 echo, <bytes>
-;   $50 OFFHI OFFLO CNTHI CNTLO          EEPROM block read  -> $51 echo, <bytes>
-;   $55 OFFHI OFFLO CNTHI CNTLO <data>   EEPROM block write -> $56 echo, $22/err
+;   $50 OFFHI OFFLO CNTHI CNTLO          EEPROM block read  -> $51 echo, $22/err, <bytes>
+;   $55 OFFHI OFFLO CNTHI CNTLO <data>   EEPROM block write -> $56 echo, $22/err,
+;                                        <each data byte echoed>, $22/$01
 
          ORG     $0100
          LBRA    SETUP
@@ -76,7 +77,7 @@ TXBYTE:  ldaa    $7C0C,Z         ; SCSR hi - TDRE in bit 0
          beq     TXBYTE
          stab    $7C0F,Z         ; SCDR lo
          pshb
-         ldd     #$0190          ; inter-byte delay (~0.25 ms)
+         ldd     #$0043          ; inter-byte delay (~42us, as the SBEC kernels)
          bsr     DELAY
          pulb
 NOOP:    rts
@@ -398,8 +399,10 @@ HC11_CK: ldaa    $7C1F,Z         ; SPSR
 ;-------------------------------------------------------------------------
 ; EE_HDR - read OFFHI OFFLO CNTHI CNTLO for the EEPROM commands, validate,
 ; and map the offset into HC11K4 space ($0D80 + offset) in ADRWORD.
-; Out: Z set = OK. Z clear = rejected, error byte already sent:
-;      $84 offset out of range, $80 invalid count
+; Replies with one status byte after the header echo, so the host always
+; knows whether data follows: $22 accepted, $84 offset out of range,
+; $80 invalid count.
+; Out: Z set = accepted. Z clear = rejected.
 ;-------------------------------------------------------------------------
 EE_HDR:  jsr     RXWORD
          std     ADRWORD
@@ -415,6 +418,8 @@ EE_HDR:  jsr     RXWORD
          ldd     ADRWORD
          addd    #$0D80
          std     ADRWORD
+         ldab    #$22            ; header accepted
+         jsr     TXBYTE
          clrb                    ; Z = 1
          rts
 EE_CNT:  ldab    #$80
@@ -425,12 +430,12 @@ EE_ERR:  jsr     TXBYTE
          rts
 ADRWORD: NOP
          NOP
-SAVDAT:  NOP
+SAVDAT:  NOP                     ; +0 data byte being written, +1 write failure flag
 
 ;-------------------------------------------------------------------------
 ; CMD_50 - read EEPROM block via HC11K4
 ; Host:  $50 OFFHI OFFLO CNTHI CNTLO
-; Reply: error byte, or COUNT data bytes
+; Reply: $22 then COUNT data bytes, or an error byte
 ;-------------------------------------------------------------------------
 CMD_50:  bsr     EE_HDR
          bne     EE_RET
@@ -445,11 +450,18 @@ EE_RET:  rts
 
 ;-------------------------------------------------------------------------
 ; CMD_55 - write EEPROM block via HC11K4
-; Host:  $55 OFFHI OFFLO CNTHI CNTLO <data, each byte echoed>
-; Reply: error byte, or after the data $22 success / $01 verify failed
+; Host:  $55 OFFHI OFFLO CNTHI CNTLO <data>
+; Reply: an error byte, or $22, then each data byte is echoed as it is
+;        received, then $22 success / $01 at least one byte failed verify
+;
+; The host must wait for each echo before sending the next byte: the
+; kernel is not listening while the HC11K4 programs a byte. A failed
+; byte does not abort the command; all COUNT bytes are still consumed,
+; so the rest of the data is never parsed as commands.
 ;-------------------------------------------------------------------------
 CMD_55:  bsr     EE_HDR
          bne     EE_RET
+         clr     SAVDAT+1        ; no failures yet
 WR_EE_LP:
          jsr     RXECHO
          stab    SAVDAT
@@ -459,13 +471,16 @@ WR_EE_LP:
          jsr     HC11_TX
          jsr     HC11_A2         ; B = readback
          cmpb    SAVDAT
-         bne     EE_WRERR
+         beq     WR_EE_OK
+         ldab    #$01
+         stab    SAVDAT+1        ; remember the failure, keep going
+WR_EE_OK:
          incw    ADRWORD
          decw    CNTBYTE
          bne     WR_EE_LP
          ldab    #$22
-         bra     EE_TX
-EE_WRERR:
+         tst     SAVDAT+1
+         beq     EE_TX
          ldab    #$01
 EE_TX:   jmp     TXBYTE
 

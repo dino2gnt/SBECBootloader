@@ -56,20 +56,43 @@ NB: Different Linux kernel versions may have different defaults for the cp2102; 
 ---------
    * Bank 0: ````0x40000```` (128K)
    * These chips should be byte-addressable and do not require  (or provide) per-bank erasure capabilities
-   * Always specify `--erase 0` so the erase algorithm starts from address `0x40000`
+   * The erase always starts from address `0x40000`
+
+#### JTEC and JTEC+:
+---------
+   * Request: ````20```` with no address. The kernel always erases the entire flash.
+   * Response: ````21````, then ````22```` on success or an error byte.
+
+`ecuwriter.py --erase` always erases the entire flash: it sends one request per bank on a 256KB SBEC3, and a single request on the others.
 
 ### Write:
 ---------
 
 #### Write to buffer:
   * Request: ````30 0Y YY````
-    * `YY YY` is the count of bytes to write to RAM buffer, zero indexed, ````0x0000```` to ````0xFFFF````. Writes from Command 30 populate a RAM buffer starting at approximately ````0x00490````. This leaves about 800 bytes of RAM for write buffer on an ECU with 2KB ('96-'97).
+    * `YY YY` is the count of bytes to write to RAM buffer, zero indexed, ````0x0000```` to ````0xFFFF````. Writes from Command 30 populate a RAM buffer starting at the end of functional code (the `#SETUP` marker in the assembly).
     * Response: ````31 YY YY````
        * Follow the response with ````0xYYYY```` bytes of data to be written to RAM buffer
        * Bytes are not echoed
        * SCI RX does NOT have to be +20V
    * Success: ````22```` is echoed when YYYY bytes have been received.
-   * **Note**: The RAM buffer size is limited to the amount of available RAM. I don't recommend greater than ````0x0300```` (768 bytes) unless you know what you're doing.  There is no range check and we will happily try to write off the end of RAM and crash if you ask us to.
+   * **Note**: The RAM buffer size is limited to the amount of available RAM, see below.
+##### Kernel size versus buffer RAM:
+
+The kernel loads at ````0x00100```` and the write buffer starts where its one-time setup code begins, so a smaller kernel leaves a larger buffer. The stack sits at the top of RAM (````0x007F6```` with 2KB, ````0x00FF6```` with 4KB). The largest value that fits is the upper limit for `ecuwriter.py`'s `--writebuffer` option:
+
+| Kernel image | ECU | Resident kernel (bytes) | Buffer starts at | Max `--writebuffer`, 2KB RAM | Max `--writebuffer`, 4KB RAM | Limit enforced by kernel |
+|---|---|---|---|---|---|---|
+| `bootloader-128K.bin` | SBEC3, 128KB flash | 922 | ````0x0049A```` | 812 | 2860 | No |
+| `bootloader-256K.bin` | SBEC3, 256KB flash | 908 | ````0x0048C```` | 826 | 2874 | No |
+| `bootloader-jtec.bin` | JTEC | 818 | ````0x00432```` | 916 | 2964 | Yes, replies ````80```` |
+| `bootloader-jtecplus.bin` | JTEC+ | 682 | ````0x003AA```` | 1052 | 3072 | Yes, replies ````80```` |
+
+   * The maximums leave 48 bytes below the initial stack pointer for the stack.
+   * `--writebuffer` defaults to 2048, which only fits an ECU with 4KB of RAM. On a 2KB ECU, pass a value at or below the 2KB column, e.g. `--writebuffer 768`.
+   * `ecuwriter.py` rounds odd values up to a whole word and refuses anything above 3072. The JTEC+ kernel itself has room for 3100 bytes with 4KB.
+   * The SBEC3 kernels do not check the count, so a value above these limits overwrites the stack. The JTEC and JTEC+ kernels still consume an oversized upload, store nothing past the buffer, and reply ````80```` in place of ````22````.
+   * A larger buffer means fewer stage/program round trips: a 256KB image takes 342 blocks at 768 bytes and 128 blocks at 2048 bytes.
 
 #### Write to flash:
    * Request: ````40 0X XX XX 0Y YY````
@@ -114,38 +137,58 @@ NB: Different Linux kernel versions may have different defaults for the cp2102; 
    * Failure:
       * ````56 0X XX YY YY 01```` if the EEPROM write fails. (probably?)
 
+### JTEC and JTEC+ EEPROM read and write:
+---------
+The JTEC and JTEC+ kernels use block commands in place of the word-at-a-time commands above. The EEPROM is 640 bytes, offsets ````0x0000```` to ````0x027F````.
+
+   * Read request: ````50 XX XX YY YY````
+      * XX XX is the EEPROM offset, YY YY is the count of bytes to read.
+   * Read response: ````51 XX XX YY YY````, then one status byte:
+      * ````22````: accepted, followed by YY YY bytes of EEPROM data
+      * ````84````: offset out of range
+      * ````80````: invalid count (zero, or runs past the end of the EEPROM)
+   * Write request: ````55 XX XX YY YY````
+   * Write response: ````56 XX XX YY YY````, then the same status byte as for a read.
+      * After ````22````, send the YY YY data bytes **one at a time**, waiting for each byte to be echoed before sending the next. The kernel is not listening while a byte is being programmed.
+      * After the last byte: ````22```` if every byte read back correctly, ````01```` if at least one did not. A failed byte does not abort the command; all YY YY bytes are always consumed.
+      * SCI RX does _not_ have to be +20V.
+
+`ecuwriter.py --read-eeprom FILE` dumps all 640 bytes. `--write-eeprom FILE` saves the current contents to `eeprom-backup-<date>-<time>.bin`, writes only the bytes that differ, and reads everything back to verify. The part number and VIN offsets are not known for these ECUs, so the `--read-partnum`, `--write-partnum`, `--read-vin` and `--write-vin` options are SBEC3 only.
+
 # ECUWriter script
 ---------
 Shows off the basic functions of the reflash kernel. I'm not fluent in Python, so be warned. Requires argparse, signal, time, and pyserial.
 ```
 $ ./ecuwriter.py --help
-usage: ecuwriter.py [-h] [--device SERIALDEVICE] [--baud BAUD] [--bootloader BOOTLOADER] [--skip-bootstrap] [--write BINFILE] [--writebuffer BUFFERSIZE] [--read DUMPFILE] [--read-partnum] [--write-partnum] [--read-vin] [--write-vin] [--flash-size {128,256}] [--erase {0,1,2,3,4,ALL}] [--read-serial READSERIAL]
+usage: ecuwriter.py [-h] [--device SERIALDEVICE] [--baud BAUD] [--ecu {sbec3-128,sbec3-256,jtec,jtecplus}] [--bootloader BOOTLOADER] [--skip-bootstrap] [--write BINFILE] [--writebuffer BUFFERSIZE]
+                    [--read DUMPFILE] [--read-partnum] [--write-partnum] [--read-vin] [--write-vin] [--read-eeprom REEPROM] [--write-eeprom WEEPROM] [--erase] [--read-serial READSERIAL]
                     [--send-serial SENDSERIAL] [--invert-rts] [--debug]
 
-A basic ECU reader & writer for the SBEC3
+A basic ECU reader & writer for the SBEC3, JTEC and JTEC+
 
 options:
   -h, --help            show this help message and exit
-  --device SERIALDEVICE, -d SERIALDEVICE
+  --device, -d SERIALDEVICE
                         The serial device to use (default: /dev/ttyUSB0)
-  --baud BAUD, -b BAUD  Connection baud rate (default: 62500)
-  --bootloader BOOTLOADER, -l BOOTLOADER
-                        Bootloader image to use (default: bootloader.bin)
+  --baud, -b BAUD       Connection baud rate (default: 62500)
+  --ecu, -e {sbec3-128,sbec3-256,jtec,jtecplus}
+                        ECU type. MOST early (-97) SBEC3 ECUs are 128K, most late (98-) are 256K (default: sbec3-256)
+  --bootloader, -l BOOTLOADER
+                        Bootloader image to use (default: the reflash kernel for the selected --ecu)
   --skip-bootstrap, -s  If the ECU is already in bootstrap with a running bootloader, use this to skip handshake and upload (default: False)
-  --write BINFILE, -w BINFILE
-                        The path and filename of the binary file to write to the ECU
-  --writebuffer BUFFERSIZE, -u BUFFERSIZE
+  --write, -w BINFILE   The path and filename of the binary file to write to the ECU
+  --writebuffer, -u BUFFERSIZE
                         The amount of ECU RAM to use for write buffer. (default: 2048)
-  --read DUMPFILE, -r DUMPFILE
-                        Read the ECU flash and store it as DUMPFILE
+  --read, -r DUMPFILE   Read the ECU flash and store it as DUMPFILE
   --read-partnum, -p    Read and print the part number stored in the ECU EEPROM
   --write-partnum, -n   Write a part number stored to the ECU EEPROM
   --read-vin, -v        Read and print the VIN stored in the ECU EEPROM
   --write-vin, -i       Write a VIN to the ECU EEPROM
-  --flash-size {128,256}, -f {128,256}
-                        Flash firmware image size. MOST SBEC3 ECUs are 256K (default: 256)
-  --erase {0,1,2,3,4,ALL}
-                        Erase Flash Bank [0,1,2,3,4|ALL], required prior to reprogramming (default: None)
+  --read-eeprom REEPROM
+                        Read the entire EEPROM and store it as REEPROM (JTEC and JTEC+ only)
+  --write-eeprom WEEPROM
+                        Write the EEPROM image WEEPROM to the ECU, changed bytes only. The current contents are backed up first (JTEC and JTEC+ only)
+  --erase               Erase the entire flash, required prior to reprogramming (default: False)
   --read-serial READSERIAL
                         Read READSERIAL bytes of data from the buffer and exit, used to read the output of raw commands.
   --send-serial SENDSERIAL
@@ -176,7 +219,7 @@ optional arguments:
 ----
 
 ```
-(08:23PM) dino@yourmomshouse SBECBootLoader $ ./ecuwriter.py --flash-size 128 --bootloader bootloader-128K.bin --read-vin
+(08:23PM) dino@yourmomshouse SBECBootLoader $ ./ecuwriter.py --ecu sbec3-128 --read-vin
 Using device /dev/ttyUSB0 at 62500 baud, 8N1
 Will apply 20V+ to SCI RX for bootstrap.  Ready? y/n/s(kip): y
 20V+ ON for 10 seconds. Turn key on now!
@@ -190,7 +233,7 @@ Booting reflash kernel...
 47010022  Kernel running!
 11  Kernel alive!
 Vehicle Identification Number from EEPROM:  4A3AK44Y0VE097567
-(08:23PM) dino@yourmomshouse SBECBootLoader $ ./ecuwriter.py --flash-size 128 --bootloader bootloader-128K.bin --read-partnum
+(08:23PM) dino@yourmomshouse SBECBootLoader $ ./ecuwriter.py --ecu sbec3-128 --read-partnum
 Using device /dev/ttyUSB0 at 62500 baud, 8N1
 Will apply 20V+ to SCI RX for bootstrap.  Ready? y/n/s(kip): s
 Skipping bootstrap!
